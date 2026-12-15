@@ -78,16 +78,18 @@ def _save_auth(a: dict) -> None:
     tmp.replace(AUTH)
 
 
-def api(path: str):
+def api(path: str, body: dict | None = None):
+    """GET, body를 주면 POST(JSON). 401(토큰 만료)은 처리 전 거절이라 POST도 한 번 다시 보낸다."""
     a = _auth()
     for i in range(2):
-        req = urllib.request.Request(API + path, headers={
+        req = urllib.request.Request(API + path, data=None if body is None else json.dumps(body).encode(), headers={
             "Authorization": "Bearer " + _id_token(force=i > 0), "Session-Key": a["sessionKey"],
             "Institute-Member-Id": str(a["memberId"]), "Client-Os": "web", "Client-Api-Version": "4.87.0",
-            "Accept": "application/json", "User-Agent": UA})
+            "Accept": "application/json", "Content-Type": "application/json", "User-Agent": UA})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r)
+                raw = r.read()
+                return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as e:
             if e.code == 401 and i == 0:
                 continue
@@ -188,9 +190,11 @@ def _inst() -> str:
 
 
 def _kst(s: str | None, fmt: str = "%m-%d %H:%M") -> str:
+    """ISO(UTC) → 한국 시각 문자열. fmt의 {요일}은 한글 요일로."""
     if not s:
         return ""
-    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(KST).strftime(fmt)
+    t = dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(KST)
+    return t.strftime(fmt.replace("{요일}", "월화수목금토일"[t.weekday()]))
 
 
 def _doc_text(s) -> str:
@@ -305,6 +309,10 @@ def week_contents(space_id: int, week: int = 0, body_chars: int = 1500) -> str:
             if att and att != "NONE":
                 head += f" 출석:{att}"
             out.append(head + f" (content_id={c['id']}, {_kst(c.get('createdAt'))})")
+            if lec.get("lectureType") in TASK_TYPES:
+                score = f", 점수 {lec['score']}/{lec.get('maxScore')}" if lec.get("score") is not None else ""
+                out.append(f"마감 {_kst(c.get('endedAt'), '%Y-%m-%d %H:%M') or '없음'} · "
+                           f"{'완료' if (det or c).get('isComplete') else '미완료'}{score}")
             body = _doc_text(lec.get("descriptionDocBlock") or lec.get("description"))
             if body:
                 out.append(_clip(body, body_chars))
@@ -320,6 +328,106 @@ def week_contents(space_id: int, week: int = 0, body_chars: int = 1500) -> str:
         if skip + 20 >= d["totalCount"]:
             break
     return "\n".join(out)
+
+
+TASK_TYPES = ("ASSIGNMENT", "QUIZ", "SURVEY")
+TYPE_KO = {"ASSIGNMENT": "과제", "QUIZ": "퀴즈", "SURVEY": "설문", "VOD": "영상"}
+
+
+def _all_contents(space_id: int) -> list[dict]:
+    """과목의 콘텐츠 전체(주차 구분 없이 한 번에)."""
+    out = []
+    for skip in range(0, 5000, 100):
+        d = api(f"/v4/institutes/spaces/{space_id}/contents?order=ASC&take=100&skip={skip}")["data"]
+        out += d["spaceContents"]
+        if skip + 100 >= d["totalCount"]:
+            return out
+    return out
+
+
+def _active_spaces() -> list[dict]:
+    return [s for s in api(f"/v4/institutes/{_inst()}/spaces") if s.get("isActive") is not False]
+
+
+def _each_space(fn, spaces: list[dict]) -> list:
+    _id_token()  # 스레드들이 동시에 갱신하지 않게 먼저 한 번
+    with ThreadPoolExecutor(8) as ex:
+        return list(ex.map(fn, spaces))
+
+
+@tool
+def todo(days: int = 14) -> str:
+    """전 과목 할 일: 마감이 N일 안에 있는 미완료 과제·퀴즈·설문, 출석 인정이 안 된 영상(출석 기간 중).
+    마감 순으로 D-day와 함께. 이미 지난 것은 빼고, 과목·content_id를 같이 준다."""
+    now = dt.datetime.now(dt.timezone.utc)
+    lim, now_s = (now + dt.timedelta(days=days)).isoformat(), now.isoformat()
+
+    def scan(s):
+        try:
+            items = _all_contents(s["id"])
+        except RuntimeError:
+            return []
+        rows, vods = [], {}  # 영상은 (마감) 단위로 묶는다 — 특강 하나에 수십 개라서
+
+        def when(end):
+            left = dt.datetime.fromisoformat(end.replace("Z", "+00:00")) - now
+            dday = f"D-{left.days}" if left.days else f"{int(left.total_seconds() // 3600)}시간 남음"
+            return f"{dday} {_kst(end, '%m-%d({요일}) %H:%M')}"
+
+        for it in items:
+            c = it["content"]
+            lec = c.get("lecture") or {}
+            t = lec.get("lectureType")
+            if t in TASK_TYPES and not c.get("isComplete"):
+                end, start = c.get("endedAt"), c.get("startedAt")
+            elif t == "VOD" and it.get("onlineAttendance") and it.get("onlineAttendanceStatus") != "PRESENT":
+                end, start = it["onlineAttendance"].get("endedAt"), it["onlineAttendance"].get("startedAt")
+            else:
+                continue
+            if not end or not (now_s <= end <= lim):
+                continue
+            if t == "VOD":
+                vods.setdefault(end, []).append(lec.get("title") or "")
+                continue
+            rows.append((end, f"{when(end)} [{TYPE_KO.get(t, t)}] {s.get('name')} / {lec.get('title')}"
+                              + (" (아직 안 열림)" if start and start > now_s else "")
+                              + f" (space_id={s['id']}, content_id={c['id']})"))
+        for end, titles in vods.items():
+            ex = ", ".join(titles[:2]) + (" 등" if len(titles) > 2 else "")
+            rows.append((end, f"{when(end)} [영상 출석] {s.get('name')} / 출석 안 된 영상 {len(titles)}개: {ex}"
+                              f" (space_id={s['id']})"))
+        return rows
+
+    rows = sorted(r for rs in _each_space(scan, _active_spaces()) for r in rs)
+    return "\n".join(r for _, r in rows) or f"{days}일 안에 마감되는 할 일이 없습니다."
+
+
+@tool
+def grades(space_id: int = 0) -> str:
+    """성적부(교수님이 공개한 점수). space_id를 주면 항목별, 0이면 전 과목 총점만."""
+    def one(sid: int) -> dict | None:
+        try:
+            return (api(f"/v4/statistics/spaces/{sid}/activity/grade") or {}).get("grade")
+        except RuntimeError:
+            return None
+
+    if space_id:
+        g = one(space_id)
+        if not g or not g.get("categories"):
+            return "공개된 성적이 없습니다."
+        out = []
+        for cat in g["categories"]:
+            out.append(f"## {cat['name']} (반영 {cat.get('scorePercentage')}%) — {cat.get('acquiredScore')}")
+            for it in cat.get("items") or []:
+                got = it.get("convertedScore")
+                out.append(f"- {it.get('name')}: 원점수 {it.get('acquiredScore') if it.get('acquiredScore') is not None else '-'}"
+                           f"/{it.get('maxScore')}, 환산 {got if got is not None else '-'}/{it.get('convertedMaxScore')}")
+        return "\n".join(out + [f"\n총점 {g.get('totalScore')} / 100"])
+    rows = []
+    for s, g in _each_space(lambda s: (s, one(s["id"])), _active_spaces()):
+        if g and g.get("categories"):
+            rows.append(f"[{s['id']}] {s.get('name')}: 총점 {g.get('totalScore')} / 100")
+    return "\n".join(rows) or "공개된 성적이 없습니다."
 
 
 # ── 공지·커뮤니티 ──────────────────────────────────────────────────────
@@ -351,17 +459,13 @@ def recent(days: int = 7) -> str:
     """모든 진행 중 과목에서 최근 N일 공지를 모아 최신순으로: 과목 / [space_id:announcement_id] 날짜 제목."""
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
     inst, rows = _inst(), []
-    _id_token()  # 스레드들이 동시에 갱신하지 않게 먼저 한 번
 
     def fetch(s):
         try:
             return s, api(f"/v4/institutes/{inst}/spaces/{s['id']}/announcements?page=1&limit=20&keyword=")["list"]
         except RuntimeError:
             return s, []
-    active = [s for s in api(f"/v4/institutes/{inst}/spaces") if s.get("isActive") is not False]
-    with ThreadPoolExecutor(8) as ex:
-        results = list(ex.map(fetch, active))
-    for s, lst in results:
+    for s, lst in _each_space(fetch, _active_spaces()):
         for x in lst:
             t = x.get("publishedAt") or x.get("createdAt") or ""
             if t >= since:
@@ -385,6 +489,72 @@ def posts(space_id: int, limit: int = 15, cursor: str = "", body_chars: int = 40
         out += _files(p)
     nxt = (r.get("meta") or {}).get("nextCursor")
     return ("\n".join(out) or "글이 없습니다.") + (f"\n\n다음 쪽 cursor={nxt}" if nxt else "")
+
+
+# ── 메시지(쪽지) ──────────────────────────────────────────────────────
+def _pm() -> str:
+    return f"/v4/institutes/{_inst()}/private-messages"
+
+
+@tool
+def messages(box: str = "inbox", keyword: str = "", unread_only: bool = False, cursor: str = "") -> str:
+    """메시지함. box는 inbox(받은)·sent(보낸). [message_id] 날짜 과목 / 상대: 미리보기.
+    보낸 메시지에는 상대가 읽은 시각을 붙인다. 본문은 message."""
+    sent = box.lower() in ("sent", "outbox", "보낸", "발신", "발신함")
+    q = f"boxType={'OUTBOX' if sent else 'INBOX'}&keyword={urllib.parse.quote(keyword)}"
+    r = api(f"{_pm()}?{q}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else ""))
+    rows = []
+    for m in r.get("list", []):
+        other = (m.get("receiver") if sent else m.get("sender")) or {}
+        read = m.get("receiverReadAt")
+        if unread_only and not sent and read:
+            continue
+        tail = (f" (읽음 {_kst(read)})" if read else " (안 읽음)") if sent else ("" if read else " •안읽음")
+        rows.append(f"[{m['id']}] {_kst(m.get('createdAt'))} {(m.get('space') or {}).get('name', '')} / "
+                    f"{'→ ' if sent else ''}{other.get('displayName', '')}: {_clip(m.get('partialDescription') or '', 60)}{tail}")
+    nxt = (r.get("meta") or {}).get("nextCursor")
+    head = f"{'보낸' if sent else '받은'} 메시지" + ("" if sent else f" (안 읽음 {r.get('unreadCount', 0)})")
+    return head + "\n" + ("\n".join(rows) or "없음.") + (f"\n\n다음 쪽 cursor={nxt}" if nxt else "")
+
+
+@tool
+def message(message_id: int) -> str:
+    """메시지 본문과 첨부(path). 받은 메시지를 열면 클라썸에서 읽음으로 바뀔 수 있다."""
+    m = api(f"{_pm()}/{message_id}")
+    s, r = m.get("sender") or {}, m.get("receiver") or {}
+    out = [f"과목: {(m.get('space') or {}).get('name', '')}",
+           f"보낸 사람: {s.get('displayName', '')} → 받는 사람: {r.get('displayName', '')}",
+           f"보낸 시각: {_kst(m.get('createdAt'), '%Y-%m-%d %H:%M')}"
+           + (f" · 읽은 시각: {_kst(m['receiverReadAt'], '%Y-%m-%d %H:%M')}" if m.get("receiverReadAt") else " · 안 읽음"),
+           "", m.get("description") or ""]
+    f = _files(m)
+    return "\n".join(out + (["", "첨부:"] + f if f else []))
+
+
+@tool
+def send_message(space_id: int, to: str, text: str, confirm: bool = False) -> str:
+    """과목 운영자(교수·조교)에게 메시지를 보낸다. 학생은 운영자에게만 보낼 수 있다.
+    to는 받는 사람 이름(일부여도 됨, 비우면 받을 수 있는 사람 목록). confirm=false면 미리보기만 돌려준다.
+    반드시 미리보기를 사용자에게 보여 주고, 사용자가 보내라고 한 뒤에만 confirm=true로 다시 호출한다."""
+    people = api(f"{_pm()}/sendable-spaces/{space_id}/receivers?keyword=").get("list", [])
+    if not people:
+        return "이 과목에서는 메시지를 보낼 수 있는 사람이 없습니다."
+    names = ", ".join(p.get("displayName", "") for p in people)
+    hit = [p for p in people if to and to.replace(" ", "") in p.get("displayName", "").replace(" ", "")]
+    if len(hit) != 1:
+        return (f"받는 사람을 하나로 정하지 못했습니다('{to}'). 보낼 수 있는 사람: {names}")
+    if not text.strip():
+        return "보낼 내용이 비어 있습니다."
+    p = hit[0]
+    if not confirm:
+        return (f"[미리보기 — 아직 안 보냄]\n과목 space_id={space_id}\n받는 사람: {p.get('displayName')}\n"
+                f"내용:\n{text}\n\n사용자가 확인하면 confirm=true로 다시 호출하세요.")
+    r = api(_pm(), {"spaceId": space_id, "description": text, "receiveSpaceMemberIds": [p["spaceMemberId"]],
+                    "attachments": []})
+    top = (api(f"{_pm()}?boxType=OUTBOX&keyword=").get("list") or [{}])[0]
+    ok = top.get("partialDescription", "").strip() and text.strip().startswith(top["partialDescription"].strip()[:20])
+    return (f"보냈습니다 → {p.get('displayName')} (message_id={top.get('id')})" if ok
+            else f"보내기 요청은 성공했지만 발신함에서 바로 확인되지 않았습니다. 응답: {json.dumps(r, ensure_ascii=False)[:300]}")
 
 
 # ── 첨부 ──────────────────────────────────────────────────────────────
