@@ -464,16 +464,20 @@ def submission(space_id: int, content_id: int) -> str:
     f = _files(s)
     if f:
         out += ["", "내 제출 파일:"] + f
-    uid = api("/v4/auth/accounts/current").get("accountId")
-    try:
-        cm = api(f"{base}/assignments/{aid}/reviewees/{uid}/comments/cursor").get("list", [])
+    mid = str(_auth()["memberId"])  # 댓글 경로는 accountId가 아니라 이 기관 프로필의 userId를 쓴다
+    uid = next((p["userId"] for p in api("/v4/auth/accounts/me/profiles").get("profiles", [])
+                if str(p.get("instituteMemberId")) == mid), None)
+    try:  # 화면의 '과제 코멘트'(관리자와 나만 보임)와 같은 목록
+        cm = api(f"{base}/assignments/{aid}/reviewees/{uid}/comments/cursor?limit=30&cursorDirection=next").get("list", [])
     except RuntimeError:
         cm = []
-    for x in cm:
-        who = (x.get("author") or x.get("user") or {}).get("displayName", "")
-        text = _doc_text(x.get("contentDocBlock") or x.get("docBlock") or x.get("content") or x.get("body"))
-        out.append(f"- 피드백 {who} {_kst(x.get('createdAt'))}: {text}")
-    out.append("" if cm else "피드백 댓글 없음")
+    out += ["", f"과제 코멘트 {len(cm)}개" + ("" if cm else " (교수님 피드백 없음)")]
+    for x in sorted(cm, key=lambda x: x.get("createdAt") or ""):
+        a = x.get("author") or {}
+        role = "학생" if (a.get("role") or {}).get("permission") == "PARTICIPANT" else "교수·조교"
+        text = _doc_text(x.get("body")) or "(글 없음)"
+        out.append(f"- {a.get('displayName', '')}({role}) {_kst(x.get('createdAt'))}: {text}")
+        out += ["  " + f for f in _files(x)]
     return "\n".join(out).rstrip()
 
 
