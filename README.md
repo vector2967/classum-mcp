@@ -77,6 +77,8 @@ uvx --from git+https://github.com/vector2967/classum-mcp classum-mcp login
 |---|---|
 | `todo` | 모든 과목에서 마감이 다가오는 미완료 과제·퀴즈·설문, 출석 안 된 영상 |
 | `grades` | 성적부(교수님이 공개한 점수), 전 과목 총점 또는 과목별 항목 |
+| `submission` | 내 과제 제출 상태: 제출 시각, 점수·채점 상태, 낸 파일, 피드백 댓글 |
+| `notifications` | 클라썸 알림센터(새 자료·과제 시작·공지·영상 미시청 알림) |
 | `messages` / `message` | 받은·보낸 메시지와 본문(보낸 메시지는 상대가 읽은 시각까지) |
 | `send_message` | 과목 운영자(교수·조교)에게 메시지 보내기(미리보기 → 확인 후 전송) |
 | `spaces` | 내 과목 목록(`space_id`) |

@@ -87,9 +87,17 @@ def api(path: str, body: dict | None = None):
             "Institute-Member-Id": str(a["memberId"]), "Client-Os": "web", "Client-Api-Version": "4.87.0",
             "Accept": "application/json", "Content-Type": "application/json", "User-Agent": UA})
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                raw = r.read()
-                return json.loads(raw) if raw.strip() else {}
+            for k in range(3 if body is None else 1):  # 연결 끊김은 GET만 재시도(POST는 중복 전송 위험)
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        raw = r.read()
+                        return json.loads(raw) if raw.strip() else {}
+                except urllib.error.HTTPError:
+                    raise
+                except (urllib.error.URLError, ConnectionError, TimeoutError):
+                    if k == (2 if body is None else 0):
+                        raise RuntimeError(f"클라썸 서버에 연결하지 못했습니다: {path}") from None
+                    time.sleep(0.5 * (k + 1))
         except urllib.error.HTTPError as e:
             if e.code == 401 and i == 0:
                 continue
@@ -428,6 +436,60 @@ def grades(space_id: int = 0) -> str:
         if g and g.get("categories"):
             rows.append(f"[{s['id']}] {s.get('name')}: 총점 {g.get('totalScore')} / 100")
     return "\n".join(rows) or "공개된 성적이 없습니다."
+
+
+@tool
+def submission(space_id: int, content_id: int) -> str:
+    """내 과제 제출 상태: 마감, 제출 시각, 점수·채점 상태, 내가 낸 본문·첨부(path), 교수님 피드백 댓글.
+    content_id는 week_contents·todo가 준 값."""
+    base = f"/v4/institutes/spaces/{space_id}/contents/{content_id}"
+    c = api(f"{base}?docBlockVersion=1")["data"]["content"]
+    lec = c.get("lecture") or {}
+    aid = (lec.get("assignment") or {}).get("id")
+    if lec.get("lectureType") != "ASSIGNMENT" or not aid:
+        return "과제 콘텐츠가 아닙니다(퀴즈·설문은 아직 지원하지 않음)."
+    out = [f"# {lec.get('title')}",
+           f"마감 {_kst(c.get('endedAt'), '%Y-%m-%d({요일}) %H:%M') or '없음'}"
+           + (" · 늦은 제출 허용" if lec.get("allowLateSubmit") else "")]
+    s = api(f"{base}/assignments/{aid}/submits/me?docBlockVersion=1").get("data")
+    if not s:
+        return "\n".join(out + ["상태: **미제출**"])
+    out.append(f"상태: 제출함 {_kst(s.get('submittedAt'), '%Y-%m-%d %H:%M')} · 채점 {s.get('reviewStatus')}"
+               + (f" {_kst(s['reviewedAt'])}" if s.get("reviewedAt") else ""))
+    if s.get("score") is not None:
+        out.append(f"점수: {s['score']} / {lec.get('maxScore')}")
+    body = _doc_text(s.get("docBlock") or s.get("body"))
+    if body:
+        out += ["", "내 제출 본문:", body]
+    f = _files(s)
+    if f:
+        out += ["", "내 제출 파일:"] + f
+    uid = api("/v4/auth/accounts/current").get("accountId")
+    try:
+        cm = api(f"{base}/assignments/{aid}/reviewees/{uid}/comments/cursor").get("list", [])
+    except RuntimeError:
+        cm = []
+    for x in cm:
+        who = (x.get("author") or x.get("user") or {}).get("displayName", "")
+        text = _doc_text(x.get("contentDocBlock") or x.get("docBlock") or x.get("content") or x.get("body"))
+        out.append(f"- 피드백 {who} {_kst(x.get('createdAt'))}: {text}")
+    out.append("" if cm else "피드백 댓글 없음")
+    return "\n".join(out).rstrip()
+
+
+@tool
+def notifications(unread_only: bool = False, cursor: str = "") -> str:
+    """클라썸 알림센터(새 자료·과제 시작·공지·영상 미시청 알림 등) 최신순 20개씩. 다음 쪽은 끝의 cursor로."""
+    q = ""
+    if cursor:
+        last_id, _, last_sort = cursor.partition(":")
+        q = f"?lastId={last_id}&lastSort={last_sort or 1}"
+    r = api(f"/institutes/{_inst()}/notifications{q}")
+    rows = [f"{'•' if not n.get('isRead') else ' '} {_kst(n.get('createdAt'))} [{n.get('spaceName') or '기관'}] {n.get('title')}"
+            for n in r.get("data", []) if not (unread_only and n.get("isRead"))]
+    head = f"알림 (안 읽음 {r.get('badgeCount', '?')}개, •=안 읽음)"
+    nxt = f"\n\n다음 쪽 cursor={r['lastId']}:{r.get('lastSort', 1)}" if r.get("lastId") and r.get("data") else ""
+    return head + "\n" + ("\n".join(rows) or "없음.") + nxt
 
 
 # ── 공지·커뮤니티 ──────────────────────────────────────────────────────
