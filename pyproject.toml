@@ -1,0 +1,22 @@
+[project]
+name = "classum-mcp"
+version = "0.1.0"
+description = "클라썸(Classum) 과목·주차 자료·공지·커뮤니티·첨부를 AI에게 주는 MCP 서버 (비공식, 읽기 전용)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3.0",
+    "pypdf>=6.0",
+    "playwright>=1.50",
+]
+
+[project.scripts]
+classum-mcp = "classum_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["classum_mcp"]
